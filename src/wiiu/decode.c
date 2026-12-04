@@ -6,6 +6,7 @@
 #include <h264/decode.h>
 #include <gx2/utils.h>
 #include <gx2/mem.h>
+#include <coreinit/time.h>
 
 #include <unistd.h>
 #include <stdbool.h>
@@ -134,6 +135,9 @@ static int wiiu_decoder_setup(int videoFormat, int width, int height, int redraw
   }
   currentTexture = 0;
 
+  // Forget any frames left over from a previous stream
+  reset_frame_queue();
+
   decodebuffer = memalign(H264_MEM_ALIGNMENT, DECODER_BUFFER_SIZE + 64);
   if (decodebuffer == NULL) {
     fprintf(stderr, "Not enough memory\n");
@@ -160,6 +164,9 @@ static void wiiu_decoder_cleanup() {
 }
 
 static int wiiu_decoder_submit_decode_unit(PDECODE_UNIT decodeUnit) {
+  uint64_t submitMs = LiGetMillis();
+  OSTime decodeStart = OSGetSystemTime();
+
   if (decodeUnit->fullLength > DECODER_BUFFER_SIZE) {
     fprintf(stderr, "Video decode buffer too small\n");
     return DR_OK;
@@ -187,7 +194,15 @@ static int wiiu_decoder_submit_decode_unit(PDECODE_UNIT decodeUnit) {
     return DR_NEED_IDR;
   }
 
-  nextFrame++;
+  OSTime decodeEnd = OSGetSystemTime();
+
+  // Timing for the stats overlay
+  tex->info.receiveMs = decodeUnit->receiveTimeMs;
+  tex->info.enqueueMs = decodeUnit->enqueueTimeMs;
+  tex->info.submitMs = submitMs;
+  tex->info.decodeUs = (uint32_t) OSTicksToMicroseconds(decodeEnd - decodeStart);
+  tex->info.hostLatencyTenthMs = decodeUnit->frameHostProcessingLatency;
+  tex->info.readyTime = decodeEnd;
 
   add_frame(tex);
 

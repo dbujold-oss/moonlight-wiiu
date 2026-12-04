@@ -33,8 +33,29 @@ static int thread_running;
 static OSThread inputThread;
 static OSAlarm inputAlarm;
 
-// ~60 Hz
-#define INPUT_UPDATE_RATE OSMillisecondsToTicks(16)
+// Check the controllers every 5 ms (200 times a second). The GamePad sends
+// its state about 180 times a second, so this picks up nearly every update.
+// It used to be every 16 ms (~60 Hz), which skipped two out of three.
+#define INPUT_UPDATE_RATE OSMillisecondsToTicks(5)
+
+// The touchscreen is still handled on every third GamePad update (~60 Hz, as
+// before), so tap and drag detection behave exactly the same.
+#define TOUCH_EVERY_N_UPDATES 3
+static int touchUpdates = 0;
+
+// Whether each controller has given us data recently. At this speed a check
+// often finds nothing new from a controller. It still keeps its player slot
+// then; otherwise the next controller would slide into its slot for a moment.
+static int vpadActive = 0;
+static int kpadActive[4] = {0};
+
+// Is a Pro Controller or Classic Controller connected on this channel?
+static int kpad_connected(int chan)
+{
+  WPADExtensionType type;
+  return WPADProbe((WPADChan) chan, &type) == 0 &&
+    (type == WPAD_EXT_PRO_CONTROLLER || type == WPAD_EXT_CLASSIC || type == WPAD_EXT_MPLUS_CLASSIC);
+}
 
 void handleTouch(VPADTouchData touch) {
   if (mouse_mode == MOUSE_MODE_ABSOLUTE) {
@@ -119,12 +140,19 @@ void wiiu_input_update(void) {
   short controllerNumber = 0;
   short gamepad_mask = 0;
 
-  for (int i = 0; i < wiiu_input_num_controllers(); i++)
+  uint32_t numControllers = wiiu_input_num_controllers();
+  for (uint32_t i = 0; i < numControllers; i++)
     gamepad_mask |= 1 << i;
 
   VPADStatus vpad;
   VPADReadError err;
   VPADRead(VPAD_CHAN_0, &vpad, 1, &err);
+  if (err == VPAD_READ_SUCCESS) {
+    vpadActive = 1;
+  } else if (err != VPAD_READ_NO_SAMPLES) {
+    vpadActive = 0;
+  }
+
   if (err == VPAD_READ_SUCCESS && !disable_gamepad) {
     uint32_t btns = vpad.hold;
     short buttonFlags = 0;
@@ -168,17 +196,34 @@ void wiiu_input_update(void) {
       vpad.leftStick.x * INT16_MAX, vpad.leftStick.y * INT16_MAX,
       vpad.rightStick.x * INT16_MAX, vpad.rightStick.y * INT16_MAX);
 
-    VPADTouchData touch;
-    VPADGetTPCalibratedPoint(VPAD_CHAN_0, &touch, &vpad.tpNormal);
-    handleTouch(touch);
+    if (++touchUpdates >= TOUCH_EVERY_N_UPDATES) {
+      touchUpdates = 0;
+
+      VPADTouchData touch;
+      VPADGetTPCalibratedPoint(VPAD_CHAN_0, &touch, &vpad.tpNormal);
+      handleTouch(touch);
+    }
+  }
+  else if (err == VPAD_READ_NO_SAMPLES && vpadActive && !disable_gamepad) {
+    // Nothing new from the GamePad this time, but it keeps player slot 1
+    controllerNumber++;
   }
 
   KPADStatus kpad_data = {0};
 	int32_t kpad_err = -1;
 	for (int i = 0; i < 4; i++) {
 		KPADReadEx((KPADChan) i, &kpad_data, 1, &kpad_err);
+		if (kpad_err == KPAD_ERROR_NO_SAMPLES) {
+      // Nothing new from this controller this time, but it keeps its player slot
+      if (kpadActive[i] && controllerNumber < 4 && kpad_connected(i))
+        controllerNumber++;
+      continue;
+    }
+
+    kpadActive[i] = 0;
 		if (kpad_err == KPAD_ERROR_OK && controllerNumber < 4) {
       if (kpad_data.extensionType == WPAD_EXT_PRO_CONTROLLER) {
+        kpadActive[i] = 1;
         uint32_t btns = kpad_data.pro.hold;
         short buttonFlags = 0;
 #define CHECKBTN(v, f) if (btns & v) buttonFlags |= f;
@@ -223,6 +268,7 @@ void wiiu_input_update(void) {
           kpad_data.pro.rightStick.x * INT16_MAX, kpad_data.pro.rightStick.y * INT16_MAX);
       }
       else if (kpad_data.extensionType == WPAD_EXT_CLASSIC || kpad_data.extensionType == WPAD_EXT_MPLUS_CLASSIC) {
+        kpadActive[i] = 1;
         uint32_t btns = kpad_data.classic.hold;
         short buttonFlags = 0;
 #define CHECKBTN(v, f) if (btns & v) buttonFlags |= f;
@@ -363,12 +409,21 @@ static void alarm_callback(OSAlarm* alarm, OSContext* ctx)
 
 static int input_thread_proc(int argc, const char **argv)
 {
+  // start each stream with a clean slate
+  vpadActive = 0;
+  for (int i = 0; i < 4; i++) {
+    kpadActive[i] = 0;
+  }
+  touchUpdates = 0;
+
   OSCreateAlarm(&inputAlarm);
   OSSetPeriodicAlarm(&inputAlarm, 0, INPUT_UPDATE_RATE, alarm_callback);
 
   while (thread_running) {
     OSWaitAlarm(&inputAlarm);
   }
+
+  return 0;
 }
 
 static void thread_deallocator(OSThread *thread, void *stack)

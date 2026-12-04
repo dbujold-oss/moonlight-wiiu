@@ -8,14 +8,21 @@
 #include <whb/proc.h>
 #include <whb/gfx.h>
 #include <coreinit/fastmutex.h>
+#include <coreinit/event.h>
+#include <coreinit/time.h>
 #include <gx2/mem.h>
 #include <gx2/draw.h>
+#include <gx2/event.h>
 #include <gx2/registers.h>
 
 #include "shaders/display.h"
 
 #define ATTRIB_SIZE (8 * 2 * sizeof(float))
 #define ATTRIB_STRIDE (4 * sizeof(float))
+
+// How long the main loop sleeps waiting for a new frame before it goes back
+// to check other things (HOME button, power button, the stream ending).
+#define FRAME_WAIT_TIMEOUT OSMillisecondsToTicks(50)
 
 static GX2Sampler screenSamp;
 static WHBGfxShaderGroup shaderGroup;
@@ -26,19 +33,16 @@ static float* drcAttribs;
 static float tvScreenSize[2];
 static float drcScreenSize[2];
 
-uint32_t currentFrame;
-uint32_t nextFrame;
-
 static OSFastMutex queueMutex;
+static OSEvent frameEvent; // signalled by the decoder each time it queues a frame
 static yuv_texture_t* queueMessages[MAX_QUEUEMESSAGES];
 static uint32_t queueWriteIndex;
 static uint32_t queueReadIndex;
 
 void wiiu_stream_init(uint32_t width, uint32_t height)
 {
-  currentFrame = nextFrame = 0;
-
   OSFastMutex_Init(&queueMutex, "");
+  OSInitEvent(&frameEvent, FALSE, OS_EVENT_MODE_AUTO);
   queueReadIndex = queueWriteIndex = 0;
 
   if (!WHBGfxLoadGFDShaderGroup(&shaderGroup, 0, display_gsh)) {
@@ -93,58 +97,94 @@ void wiiu_stream_init(uint32_t width, uint32_t height)
   drcAttribs[i++] = 0.0f;                      drcAttribs[i++] = (float) cb->surface.height;
   drcAttribs[i++] = 0.0f;                      drcAttribs[i++] = 1.0f;
   GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, drcAttribs, ATTRIB_SIZE);
+
+  if (show_stats) {
+    stats_init();
+  }
+}
+
+// Draws one video frame into the current render target (TV or GamePad).
+static void draw_frame(yuv_texture_t* tex, float* screenSize, float* attribs)
+{
+  WHBGfxClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+
+  GX2SetPixelTexture(&tex->yTex, 0);
+  GX2SetPixelTexture(&tex->uvTex, 1);
+  GX2SetPixelSampler(&screenSamp, 0);
+  GX2SetPixelSampler(&screenSamp, 1);
+
+  GX2SetFetchShader(&shaderGroup.fetchShader);
+  GX2SetVertexShader(shaderGroup.vertexShader);
+  GX2SetPixelShader(shaderGroup.pixelShader);
+
+  GX2SetVertexUniformReg(0, 2, screenSize);
+  GX2SetAttribBuffer(0, ATTRIB_SIZE, ATTRIB_STRIDE, attribs);
+  GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS, 4, 0, 1);
+
+  if (show_stats) {
+    stats_draw();
+  }
+}
+
+// Blocks until everything we've handed to the display is actually on screen.
+// A swap becomes visible ("flips") at the next screen refresh.
+static void wait_for_flip(void)
+{
+  uint32_t swapCount, flipCount;
+  OSTime lastFlip, lastVsync;
+
+  // Same safety limit as WHBGfxBeginRender, in case the GPU stops responding
+  for (int i = 0; i < 10; i++) {
+    GX2GetSwapStatus(&swapCount, &flipCount, &lastFlip, &lastVsync);
+    if (flipCount >= swapCount) {
+      break;
+    }
+
+    GX2WaitForVsync();
+  }
 }
 
 void wiiu_stream_draw(void)
 {
-  yuv_texture_t* tex = get_frame();
-  if (tex) {
-    if (++currentFrame <= nextFrame - NUM_BUFFERS) {
-      // display thread is behind decoder, skip frame
+  frame_info_t info;
+  uint32_t dropped = 0;
+
+  // Sleep until the decoder hands us a frame, instead of spinning. The timeout
+  // lets the main loop still notice HOME, the power button and the stream ending.
+  yuv_texture_t* tex = get_newest_frame(&dropped, &info);
+  if (!tex) {
+    OSWaitEventWithTimeout(&frameEvent, FRAME_WAIT_TIMEOUT);
+    tex = get_newest_frame(&dropped, &info);
+    if (!tex) {
+      return;
     }
-    else {
-      WHBGfxBeginRender();
+  }
 
-      // TV
-      WHBGfxBeginRenderTV();
-      WHBGfxClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+  // Anything older than this frame was never shown, because a newer one replaced it
+  if (show_stats) {
+    stats_frames_dropped(dropped);
+  }
 
-      GX2SetPixelTexture(&tex->yTex, 0);
-      GX2SetPixelTexture(&tex->uvTex, 1);
-      GX2SetPixelSampler(&screenSamp, 0);
-      GX2SetPixelSampler(&screenSamp, 1);
+  WHBGfxBeginRender();
 
-      GX2SetFetchShader(&shaderGroup.fetchShader);
-      GX2SetVertexShader(shaderGroup.vertexShader);
-      GX2SetPixelShader(shaderGroup.pixelShader);
+  WHBGfxBeginRenderTV();
+  draw_frame(tex, tvScreenSize, tvAttribs);
+  WHBGfxFinishRenderTV();
 
-      GX2SetVertexUniformReg(0, 2, tvScreenSize);
-      GX2SetAttribBuffer(0, ATTRIB_SIZE, ATTRIB_STRIDE, tvAttribs);
-      GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS, 4, 0, 1);
+  WHBGfxBeginRenderDRC();
+  draw_frame(tex, drcScreenSize, drcAttribs);
+  WHBGfxFinishRenderDRC();
 
-      WHBGfxFinishRenderTV();
+  WHBGfxFinishRender();
 
-      // DRC
-      WHBGfxBeginRenderDRC();
-      WHBGfxClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+  // Wait now, right after this frame, until it's on screen. Waiting here instead
+  // of at the start of the next frame means the next frame gets picked after the
+  // refresh, so it's always the newest one available.
+  wait_for_flip();
 
-      GX2SetPixelTexture(&tex->yTex, 0);
-      GX2SetPixelTexture(&tex->uvTex, 1);
-      GX2SetPixelSampler(&screenSamp, 0);
-      GX2SetPixelSampler(&screenSamp, 1);
-
-      GX2SetFetchShader(&shaderGroup.fetchShader);
-      GX2SetVertexShader(shaderGroup.vertexShader);
-      GX2SetPixelShader(shaderGroup.pixelShader);
-
-      GX2SetVertexUniformReg(0, 2, drcScreenSize);
-      GX2SetAttribBuffer(0, ATTRIB_SIZE, ATTRIB_STRIDE, drcAttribs);
-      GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS, 4, 0, 1);
-      
-      WHBGfxFinishRenderDRC();
-
-      WHBGfxFinishRender();
-    }
+  if (show_stats) {
+    stats_frame_shown(&info, OSGetSystemTime());
+    stats_update();
   }
 }
 
@@ -154,22 +194,32 @@ void wiiu_stream_fini(void)
   free(drcAttribs);
 
   WHBGfxFreeShaderGroup(&shaderGroup);
+
+  if (show_stats) {
+    stats_fini();
+  }
 }
 
-void* get_frame(void)
+yuv_texture_t* get_newest_frame(uint32_t* droppedOut, frame_info_t* infoOut)
 {
   OSFastMutex_Lock(&queueMutex);
 
   uint32_t elements_in = queueWriteIndex - queueReadIndex;
-  if(elements_in == 0) {
+  if (elements_in == 0) {
     OSFastMutex_Unlock(&queueMutex);
+    *droppedOut = 0;
     return NULL; // framequeue is empty
   }
 
-  uint32_t i = (queueReadIndex)++ & (MAX_QUEUEMESSAGES - 1);
-  yuv_texture_t* message = queueMessages[i];
+  // Take the newest frame and skip everything older: showing an older frame
+  // would only add delay.
+  yuv_texture_t* message = queueMessages[(queueWriteIndex - 1) & (MAX_QUEUEMESSAGES - 1)];
+  queueReadIndex = queueWriteIndex;
+  *infoOut = message->info;
 
   OSFastMutex_Unlock(&queueMutex);
+
+  *droppedOut = elements_in - 1;
   return message;
 }
 
@@ -179,14 +229,30 @@ void add_frame(yuv_texture_t* msg)
 
   uint32_t elements_in = queueWriteIndex - queueReadIndex;
   if (elements_in == MAX_QUEUEMESSAGES) {
-    OSFastMutex_Unlock(&queueMutex);
-    return; // framequeue is full
+    // framequeue is full: forget the oldest frame so the newest one still gets in
+    queueReadIndex++;
   }
 
   uint32_t i = (queueWriteIndex)++ & (MAX_QUEUEMESSAGES - 1);
   queueMessages[i] = msg;
 
   OSFastMutex_Unlock(&queueMutex);
+
+  // wake up the main loop
+  OSSignalEvent(&frameEvent);
+}
+
+void reset_frame_queue(void)
+{
+  OSFastMutex_Lock(&queueMutex);
+  queueReadIndex = queueWriteIndex = 0;
+  OSFastMutex_Unlock(&queueMutex);
+
+  OSResetEvent(&frameEvent);
+
+  if (show_stats) {
+    stats_reset();
+  }
 }
 
 void wiiu_setup_renderstate(void)

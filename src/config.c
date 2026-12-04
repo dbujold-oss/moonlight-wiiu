@@ -33,6 +33,8 @@ extern int disable_gamepad;
 extern int swap_buttons;
 extern mouse_modes mouse_mode;
 extern int autostream;
+extern int show_stats;
+extern int audio_buffer_samples;
 
 extern ssize_t getline(char **buf, size_t *bufsiz, FILE *fp);
 
@@ -84,6 +86,8 @@ static struct option long_options[] = {
   {"swap_buttons", no_argument, NULL, 'B'},
   {"autostream", no_argument, NULL, 'C'},
   {"mouse_mode", required_argument, NULL, 'D'},
+  {"show_stats", no_argument, NULL, 'E'},
+  {"audio_buffer", required_argument, NULL, 'F'},
 #endif
   {"nomouseemulation", no_argument, NULL, '4'},
   {"pin", required_argument, NULL, '5'},
@@ -282,6 +286,12 @@ static void parse_argument(int c, char* value, PCONFIGURATION config) {
     else if (strcasecmp(value, "touchscreen") == 0)
       mouse_mode = MOUSE_MODE_TOUCHSCREEN;
     break;
+  case 'E':
+    show_stats = true;
+    break;
+  case 'F':
+    audio_buffer_samples = atoi(value);
+    break;
 #endif
   case '4':
     config->mouse_emulation = false;
@@ -331,6 +341,22 @@ bool config_file_parse(char* filename, PCONFIGURATION config) {
 #else
     char key[1024];
     if (sscanf(line, "%1023s = %4095s[^\n]", key, value) == 2) {
+      // The scan above stops at the first space, which cut app names like
+      // "Steam Big Picture Mode" down to "Steam". For the app name, use the
+      // whole rest of the line instead.
+      if (strcmp(key, "app") == 0) {
+        const char* start = strchr(line, '=') + 1; // sscanf matched '=', so it's there
+        while (*start == ' ' || *start == '\t')
+          start++;
+
+        strncpy(value, start, 4095);
+        value[4095] = '\0';
+
+        size_t end = strlen(value);
+        while (end > 0 && (value[end - 1] == '\n' || value[end - 1] == '\r' ||
+                           value[end - 1] == ' ' || value[end - 1] == '\t'))
+          value[--end] = '\0';
+      }
 #endif
       if (strcmp(key, "address") == 0) {
         config->address = strdup(value);
