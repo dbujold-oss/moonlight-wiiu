@@ -4,7 +4,7 @@
 #define _GNU_SOURCE
 #endif
 
-#define VERSION_STRING "v1.6-lowlatency-2"
+#define VERSION_STRING "v1.6-lowlatency-3"
 
 enum {
   STATE_INVALID,
@@ -30,6 +30,9 @@ extern int is_error;
 extern char message_buffer[1024];
 
 #define FRAME_BUFFER 12
+
+extern int disable_tv;       // only draw the picture on the GamePad while streaming
+extern int old_frame_timing; // draw frames as they arrive, instead of late latching
 
 void wiiu_stream_init(uint32_t width, uint32_t height);
 void wiiu_stream_draw(void);
@@ -73,7 +76,9 @@ void stats_init(void);
 void stats_fini(void);
 void stats_reset(void); // call when a new stream starts
 void stats_frames_dropped(uint32_t count);
-void stats_frame_shown(const frame_info_t* info, OSTime shownTime);
+// pickedTime: the drawing loop took the frame; drawnTime: the GPU finished
+// drawing it; shownTime: it's on screen (all OSGetSystemTime clock)
+void stats_frame_shown(const frame_info_t* info, OSTime pickedTime, OSTime drawnTime, OSTime shownTime);
 void stats_draw(void); // draws the box into the current render target (TV or DRC)
 void stats_update(void); // call after a frame is shown: refreshes the box, writes log lines
 void stats_idle(void);   // call while waiting for frames, so the log keeps going

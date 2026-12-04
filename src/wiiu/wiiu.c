@@ -9,6 +9,7 @@
 #include <whb/gfx.h>
 #include <coreinit/fastmutex.h>
 #include <coreinit/event.h>
+#include <coreinit/thread.h>
 #include <coreinit/time.h>
 #include <gx2/mem.h>
 #include <gx2/draw.h>
@@ -39,11 +40,46 @@ static yuv_texture_t* queueMessages[MAX_QUEUEMESSAGES];
 static uint32_t queueWriteIndex;
 static uint32_t queueReadIndex;
 
+// "disable_tv = true" in moonlight.conf: don't draw the picture on the TV while
+// streaming, only on the GamePad. Less drawing means each frame is more likely
+// to be ready in time for the GamePad's next screen refresh.
+int disable_tv = 0;
+
+// With the TV picture off, the TV is blacked out at the start of a stream. It
+// has two screen buffers that take turns, so both get blacked out.
+#define TV_BLANK_FRAMES 2
+static int tvBlankFrames;
+
+// Late latching. A frame is only shown at a screen refresh, so drawing it the
+// moment it arrives doesn't get it on screen any sooner: it just waits for the
+// refresh. Worse, while the loop waits, the next frame arrives and has to wait
+// too, then gets drawn right after the refresh and waits almost a whole
+// refresh again. Since the PC sends 60 frames a second and the screen refreshes
+// 59.94 times, the loop gets stuck doing that.
+// Instead, the loop now sleeps until just before the next refresh (by how long
+// drawing takes, plus a safety margin), then draws the newest frame.
+// "old_frame_timing = true" in moonlight.conf switches back to the old way.
+int old_frame_timing = 0;
+
+#define LATCH_MARGIN_US 1500        // spare time left before the refresh
+#define DRAW_ESTIMATE_START_US 3000 // until the first frames have been timed
+#define DRAW_ESTIMATE_MIN_US 500
+#define DRAW_ESTIMATE_MAX_US 10000
+#define REFRESH_US_START 16683      // 59.94 Hz, until measured
+
+static OSTime refreshPeriod;   // measured time between screen refreshes
+static OSTime lastRefreshSeen; // when the loop last woke up at a refresh (0 = not yet)
+static OSTime nextRefresh;     // when the next refresh is due (0 = not known yet)
+static uint32_t drawEstimateUs;// how long drawing a frame takes: a slowly fading peak
+
 void wiiu_stream_init(uint32_t width, uint32_t height)
 {
   OSFastMutex_Init(&queueMutex, "");
   OSInitEvent(&frameEvent, FALSE, OS_EVENT_MODE_AUTO);
   queueReadIndex = queueWriteIndex = 0;
+
+  refreshPeriod = OSMicrosecondsToTicks(REFRESH_US_START);
+  drawEstimateUs = DRAW_ESTIMATE_START_US;
 
   if (!WHBGfxLoadGFDShaderGroup(&shaderGroup, 0, display_gsh)) {
     printf("Cannot load shader\n");
@@ -104,10 +140,11 @@ void wiiu_stream_init(uint32_t width, uint32_t height)
 }
 
 // Draws one video frame into the current render target (TV or GamePad).
+// There's no clearing the screen first: the video covers every pixel and is
+// fully opaque, so a clear (of the colour and the unused depth buffer) would
+// only cost GPU time before the frame can be shown.
 static void draw_frame(yuv_texture_t* tex, float* screenSize, float* attribs)
 {
-  WHBGfxClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-
   GX2SetPixelTexture(&tex->yTex, 0);
   GX2SetPixelTexture(&tex->uvTex, 1);
   GX2SetPixelSampler(&screenSamp, 0);
@@ -126,6 +163,30 @@ static void draw_frame(yuv_texture_t* tex, float* screenSize, float* attribs)
   }
 }
 
+// The loop just woke up at a screen refresh: work out when the next one is due,
+// and keep the measured time between refreshes up to date (50 Hz TVs too)
+static void note_refresh(OSTime now)
+{
+  if (refreshPeriod == 0) {
+    refreshPeriod = OSMicrosecondsToTicks(REFRESH_US_START);
+  }
+
+  if (lastRefreshSeen && now > lastRefreshSeen) {
+    OSTime since = now - lastRefreshSeen;
+    uint64_t refreshes = (since + refreshPeriod / 2) / refreshPeriod;
+    if (refreshes >= 1 && refreshes <= 4) {
+      OSTime sample = since / refreshes;
+      // ignore anything that isn't between 47 and 67 refreshes a second
+      if (sample > OSMicrosecondsToTicks(15000) && sample < OSMicrosecondsToTicks(21000)) {
+        refreshPeriod = refreshPeriod - refreshPeriod / 16 + sample / 16;
+      }
+    }
+  }
+
+  lastRefreshSeen = now;
+  nextRefresh = now + refreshPeriod;
+}
+
 // Blocks until everything we've handed to the display is actually on screen.
 // A swap becomes visible ("flips") at the next screen refresh.
 static void wait_for_flip(void)
@@ -141,7 +202,48 @@ static void wait_for_flip(void)
     }
 
     GX2WaitForVsync();
+    note_refresh(OSGetSystemTime());
   }
+}
+
+// Late latching: sleeps until just before the next screen refresh, leaving
+// enough time to draw a frame for it
+static void wait_for_latch_point(void)
+{
+  if (old_frame_timing || nextRefresh == 0 || refreshPeriod == 0) {
+    return;
+  }
+
+  OSTime now = OSGetSystemTime();
+
+  // If refreshes went by without a frame, move on to the next one still to come
+  if (nextRefresh <= now) {
+    nextRefresh += ((now - nextRefresh) / refreshPeriod + 1) * refreshPeriod;
+  }
+
+  OSTime lead = OSMicrosecondsToTicks(drawEstimateUs + LATCH_MARGIN_US);
+  if (nextRefresh > now + lead) {
+    OSTime sleep = nextRefresh - lead - now;
+    if (sleep < refreshPeriod) {
+      OSSleepTicks(sleep);
+    }
+  }
+}
+
+// Keeps track of how long drawing takes: goes up straight away when a frame
+// takes longer, and comes back down slowly
+static void note_draw_time(OSTime pickedTime, OSTime drawnTime)
+{
+  uint32_t drawUs = drawnTime > pickedTime ? (uint32_t) OSTicksToMicroseconds(drawnTime - pickedTime) : 0;
+
+  if (drawUs > drawEstimateUs) {
+    drawEstimateUs = drawUs;
+  } else {
+    drawEstimateUs -= (drawEstimateUs - drawUs) / 32;
+  }
+
+  if (drawEstimateUs < DRAW_ESTIMATE_MIN_US) drawEstimateUs = DRAW_ESTIMATE_MIN_US;
+  if (drawEstimateUs > DRAW_ESTIMATE_MAX_US) drawEstimateUs = DRAW_ESTIMATE_MAX_US;
 }
 
 void wiiu_stream_draw(void)
@@ -149,8 +251,12 @@ void wiiu_stream_draw(void)
   frame_info_t info;
   uint32_t dropped = 0;
 
-  // Sleep until the decoder hands us a frame, instead of spinning. The timeout
-  // lets the main loop still notice HOME, the power button and the stream ending.
+  // Wait until just before the next refresh, then take the newest frame
+  wait_for_latch_point();
+
+  // If there's none yet, sleep until the decoder hands us one, instead of
+  // spinning. The timeout lets the main loop still notice HOME, the power
+  // button and the stream ending.
   yuv_texture_t* tex = get_newest_frame(&dropped, &info);
   if (!tex) {
     OSWaitEventWithTimeout(&frameEvent, FRAME_WAIT_TIMEOUT);
@@ -164,6 +270,8 @@ void wiiu_stream_draw(void)
     }
   }
 
+  OSTime pickedTime = OSGetSystemTime();
+
   // Anything older than this frame was never shown, because a newer one replaced it
   if (stats_enabled()) {
     stats_frames_dropped(dropped);
@@ -171,15 +279,27 @@ void wiiu_stream_draw(void)
 
   WHBGfxBeginRender();
 
-  WHBGfxBeginRenderTV();
-  draw_frame(tex, tvScreenSize, tvAttribs);
-  WHBGfxFinishRenderTV();
+  if (!disable_tv) {
+    WHBGfxBeginRenderTV();
+    draw_frame(tex, tvScreenSize, tvAttribs);
+    WHBGfxFinishRenderTV();
+  }
+  else if (tvBlankFrames > 0) {
+    WHBGfxBeginRenderTV();
+    WHBGfxClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    WHBGfxFinishRenderTV();
+    tvBlankFrames--;
+  }
 
   WHBGfxBeginRenderDRC();
   draw_frame(tex, drcScreenSize, drcAttribs);
   WHBGfxFinishRenderDRC();
 
+  // Hands the frame over to be shown at the next screen refresh, and waits for
+  // the GPU to finish drawing it
   WHBGfxFinishRender();
+  OSTime drawnTime = OSGetSystemTime();
+  note_draw_time(pickedTime, drawnTime);
 
   // Wait now, right after this frame, until it's on screen. Waiting here instead
   // of at the start of the next frame means the next frame gets picked after the
@@ -187,7 +307,7 @@ void wiiu_stream_draw(void)
   wait_for_flip();
 
   if (stats_enabled()) {
-    stats_frame_shown(&info, OSGetSystemTime());
+    stats_frame_shown(&info, pickedTime, drawnTime, OSGetSystemTime());
     stats_update();
   }
 }
@@ -253,6 +373,14 @@ void reset_frame_queue(void)
   OSFastMutex_Unlock(&queueMutex);
 
   OSResetEvent(&frameEvent);
+
+  tvBlankFrames = TV_BLANK_FRAMES;
+
+  // Start the late-latching timing afresh
+  refreshPeriod = OSMicrosecondsToTicks(REFRESH_US_START);
+  lastRefreshSeen = 0;
+  nextRefresh = 0;
+  drawEstimateUs = DRAW_ESTIMATE_START_US;
 
   if (stats_enabled()) {
     stats_reset();

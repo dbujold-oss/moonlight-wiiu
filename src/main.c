@@ -41,6 +41,7 @@
 
 #include "wiiu/wiiu.h"
 #include <whb/gfx.h>
+#include <gx2/display.h>
 #include <vpad/input.h>
 
 #ifdef DEBUG
@@ -355,10 +356,22 @@ int main(int argc, char* argv[]) {
             start_input_thread();
 
             // With "stats_log = true", start a new log file for this stream
-            char settings[128];
-            snprintf(settings, sizeof(settings), "%dx%d, %d fps, %d kbps, packet size %d",
+            const char* tvMode;
+            switch (GX2GetSystemTVScanMode()) {
+              case GX2_TV_SCAN_MODE_480I: tvMode = "480i"; break;
+              case GX2_TV_SCAN_MODE_480P: tvMode = "480p"; break;
+              case GX2_TV_SCAN_MODE_576I: tvMode = "576i"; break;
+              case GX2_TV_SCAN_MODE_720P: tvMode = "720p"; break;
+              case GX2_TV_SCAN_MODE_1080I: tvMode = "1080i"; break;
+              case GX2_TV_SCAN_MODE_1080P: tvMode = "1080p"; break;
+              default: tvMode = "none"; break;
+            }
+            char settings[200];
+            snprintf(settings, sizeof(settings), "%dx%d, %d fps, %d kbps, packet size %d, TV %s%s, %s",
                      config.stream.width, config.stream.height, config.stream.fps,
-                     config.stream.bitrate, config.stream.packetSize);
+                     config.stream.bitrate, config.stream.packetSize,
+                     tvMode, disable_tv ? " (picture off: disable_tv)" : "",
+                     old_frame_timing ? "old frame timing" : "late latching");
             stats_log_start(settings);
 
             state = STATE_STREAMING;

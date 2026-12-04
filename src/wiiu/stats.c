@@ -46,7 +46,8 @@ int stats_log = 0;
 #define LOG_COLUMNS \
   "clock,seconds,fps,frames_in,skipped,lost,keyframes,decode_errors,video_kbps," \
   "ping_ms,ping_jitter_ms,pc_ms,receive_ms,receive_max_ms,queue_ms," \
-  "decode_ms,decode_max_ms,screen_wait_ms,total_ms,total_max_ms,longest_gap_ms," \
+  "decode_ms,decode_max_ms,screen_wait_ms,pickup_ms,draw_ms,draw_max_ms,vsync_ms," \
+  "total_ms,total_max_ms,longest_gap_ms," \
   "audio_ms,audio_runouts,audio_trims,audio_cushion_ms"
 
 // Totals for the frames shown since the last refresh (or the last log line)
@@ -58,10 +59,14 @@ typedef struct {
   uint64_t receiveMs;    // first to last packet of each frame
   uint64_t queueMs;      // waiting for our decoder to pick the frame up
   uint64_t decodeUs;     // copying + decoding
-  uint64_t waitUs;       // decoded until on screen
+  uint64_t waitUs;       // decoded until on screen, made up of:
+  uint64_t pickupUs;     //   decoded until the drawing loop took it
+  uint64_t drawUs;       //   drawing it (until the GPU finished)
+  uint64_t vsyncUs;      //   waiting for the screen refresh that shows it
   // The worst single frame (only the log uses these)
   uint32_t receiveMaxMs;
   uint32_t decodeMaxUs;
+  uint32_t drawMaxUs;
   uint32_t frameMaxUs;   // PC + receive + queue + decode + screen wait, for one frame
   uint32_t gapMaxUs;     // longest time between two frames reaching the screen
 } stats_window_t;
@@ -164,8 +169,15 @@ void stats_video_error(void)
   videoErrors++;
 }
 
+// The time from a to b in microseconds (0 if b isn't after a)
+static uint32_t us_between(OSTime a, OSTime b)
+{
+  return b > a ? (uint32_t) OSTicksToMicroseconds(b - a) : 0;
+}
+
 static void window_add_frame(stats_window_t* w, const frame_info_t* info,
                              uint32_t receiveMs, uint32_t queueMs, uint32_t waitUs,
+                             uint32_t pickupUs, uint32_t drawUs, uint32_t vsyncUs,
                              uint32_t frameUs, uint32_t gapUs)
 {
   w->shown++;
@@ -179,9 +191,13 @@ static void window_add_frame(stats_window_t* w, const frame_info_t* info,
   w->queueMs += queueMs;
   w->decodeUs += info->decodeUs;
   w->waitUs += waitUs;
+  w->pickupUs += pickupUs;
+  w->drawUs += drawUs;
+  w->vsyncUs += vsyncUs;
 
   if (receiveMs > w->receiveMaxMs) w->receiveMaxMs = receiveMs;
   if (info->decodeUs > w->decodeMaxUs) w->decodeMaxUs = info->decodeUs;
+  if (drawUs > w->drawMaxUs) w->drawMaxUs = drawUs;
   if (frameUs > w->frameMaxUs) w->frameMaxUs = frameUs;
   if (gapUs > w->gapMaxUs) w->gapMaxUs = gapUs;
 }
@@ -192,11 +208,14 @@ void stats_frames_dropped(uint32_t count)
   logWindow.dropped += count;
 }
 
-void stats_frame_shown(const frame_info_t* info, OSTime shownTime)
+void stats_frame_shown(const frame_info_t* info, OSTime pickedTime, OSTime drawnTime, OSTime shownTime)
 {
   uint32_t receiveMs = info->enqueueMs >= info->receiveMs ? (uint32_t) (info->enqueueMs - info->receiveMs) : 0;
   uint32_t queueMs = info->submitMs >= info->enqueueMs ? (uint32_t) (info->submitMs - info->enqueueMs) : 0;
-  uint32_t waitUs = shownTime > info->readyTime ? (uint32_t) OSTicksToMicroseconds(shownTime - info->readyTime) : 0;
+  uint32_t waitUs = us_between(info->readyTime, shownTime);
+  uint32_t pickupUs = us_between(info->readyTime, pickedTime);
+  uint32_t drawUs = us_between(pickedTime, drawnTime);
+  uint32_t vsyncUs = us_between(drawnTime, shownTime);
 
   // This frame's time from the PC starting on it to it being on screen, apart
   // from the network trip (added when the numbers are written out)
@@ -208,8 +227,8 @@ void stats_frame_shown(const frame_info_t* info, OSTime shownTime)
   }
   lastShownTime = shownTime;
 
-  window_add_frame(&boxWindow, info, receiveMs, queueMs, waitUs, frameUs, gapUs);
-  window_add_frame(&logWindow, info, receiveMs, queueMs, waitUs, frameUs, gapUs);
+  window_add_frame(&boxWindow, info, receiveMs, queueMs, waitUs, pickupUs, drawUs, vsyncUs, frameUs, gapUs);
+  window_add_frame(&logWindow, info, receiveMs, queueMs, waitUs, pickupUs, drawUs, vsyncUs, frameUs, gapUs);
 }
 
 // ---- The log file -------------------------------------------------------------
@@ -478,11 +497,15 @@ static void log_row(OSTime now)
     line_add_tenths(&line, decodeTenths);
     line_add_tenths(&line, w->decodeMaxUs / 100);
     line_add_tenths(&line, waitTenths);
+    line_add_tenths(&line, (uint32_t) (w->pickupUs / 100 / w->shown));
+    line_add_tenths(&line, (uint32_t) (w->drawUs / 100 / w->shown));
+    line_add_tenths(&line, w->drawMaxUs / 100);
+    line_add_tenths(&line, (uint32_t) (w->vsyncUs / 100 / w->shown));
     line_add_tenths(&line, totalTenths);
     line_add_tenths(&line, w->frameMaxUs / 100 + halfRttTenths);
   }
   else {
-    for (int i = 0; i < 9; i++) {
+    for (int i = 0; i < 13; i++) {
       line_add_blank(&line);
     }
   }

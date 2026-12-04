@@ -35,6 +35,8 @@ extern mouse_modes mouse_mode;
 extern int autostream;
 extern int show_stats;
 extern int stats_log;
+extern int disable_tv;
+extern int old_frame_timing;
 extern int audio_buffer_samples;
 
 extern ssize_t getline(char **buf, size_t *bufsiz, FILE *fp);
@@ -90,6 +92,8 @@ static struct option long_options[] = {
   {"show_stats", no_argument, NULL, 'E'},
   {"audio_buffer", required_argument, NULL, 'F'},
   {"stats_log", no_argument, NULL, 'G'},
+  {"disable_tv", no_argument, NULL, 'H'},
+  {"old_frame_timing", no_argument, NULL, 'I'},
 #endif
   {"nomouseemulation", no_argument, NULL, '4'},
   {"pin", required_argument, NULL, '5'},
@@ -296,6 +300,12 @@ static void parse_argument(int c, char* value, PCONFIGURATION config) {
     break;
   case 'G':
     stats_log = true;
+    break;
+  case 'H':
+    disable_tv = true;
+    break;
+  case 'I':
+    old_frame_timing = true;
     break;
 #endif
   case '4':
