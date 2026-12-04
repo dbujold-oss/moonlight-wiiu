@@ -4,7 +4,7 @@
 #define _GNU_SOURCE
 #endif
 
-#define VERSION_STRING "v1.6-lowlatency"
+#define VERSION_STRING "v1.6-lowlatency-2"
 
 enum {
   STATE_INVALID,
@@ -65,20 +65,33 @@ yuv_texture_t* get_newest_frame(uint32_t* droppedOut, frame_info_t* infoOut);
 void add_frame(yuv_texture_t* msg);
 void reset_frame_queue(void); // call when a new stream starts
 
-// stats overlay (stats.c)
-extern int show_stats;
+// stats box and stats log (stats.c)
+extern int show_stats; // the box in the corner
+extern int stats_log;  // one line per second saved to the SD card
+static inline int stats_enabled(void) { return show_stats || stats_log; }
 void stats_init(void);
 void stats_fini(void);
-void stats_reset(void);
+void stats_reset(void); // call when a new stream starts
 void stats_frames_dropped(uint32_t count);
 void stats_frame_shown(const frame_info_t* info, OSTime shownTime);
-void stats_draw(void); // draws the overlay into the current render target (TV or DRC)
-void stats_update(void); // refreshes the numbers about twice a second; call after a frame is shown
+void stats_draw(void); // draws the box into the current render target (TV or DRC)
+void stats_update(void); // call after a frame is shown: refreshes the box, writes log lines
+void stats_idle(void);   // call while waiting for frames, so the log keeps going
+// from the decoder thread
+void stats_video_frame(int frameNumber, int frameType, int bytes);
+void stats_video_error(void);
+// the log file: one per stream
+void stats_log_start(const char* settings); // after the stream has started
+void stats_log_stop(void);                  // when it stops (fine to call twice)
+void stats_log_note(const char* format, ...); // adds a "# ..." line; safe from any thread
 
 // audio (audio.c)
 extern int audio_buffer_samples;
 int wiiu_audio_buffered_ms(void);
-uint32_t wiiu_audio_skips(void);
+uint32_t wiiu_audio_skips(void);   // run-outs + trims, since the stream started
+uint32_t wiiu_audio_runouts(void); // times the sound ran out
+uint32_t wiiu_audio_trims(void);   // packets skipped to keep the delay down
+int wiiu_audio_cushion_ms(void);   // current Wi-Fi cushion (-1 if not streaming)
 
 extern AUDIO_RENDERER_CALLBACKS audio_callbacks_wiiu;
 extern DECODER_RENDERER_CALLBACKS decoder_callbacks_wiiu;

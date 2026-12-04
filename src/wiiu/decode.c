@@ -167,8 +167,17 @@ static int wiiu_decoder_submit_decode_unit(PDECODE_UNIT decodeUnit) {
   uint64_t submitMs = LiGetMillis();
   OSTime decodeStart = OSGetSystemTime();
 
+  // For the stats log: frames arriving, gaps in their numbers (frames lost on
+  // the way), keyframes, and how much video came in
+  if (stats_enabled()) {
+    stats_video_frame(decodeUnit->frameNumber, decodeUnit->frameType, decodeUnit->fullLength);
+  }
+
   if (decodeUnit->fullLength > DECODER_BUFFER_SIZE) {
     fprintf(stderr, "Video decode buffer too small\n");
+    if (stats_enabled()) {
+      stats_video_error();
+    }
     return DR_OK;
   }
 
@@ -183,6 +192,9 @@ static int wiiu_decoder_submit_decode_unit(PDECODE_UNIT decodeUnit) {
   int res = H264DECSetBitstream(decoder, decodebuffer, length, 0);
   if (res != 0) {
     printf("h264_wiiu: Error setting bitstream 0x%07X\n", res);
+    if (stats_enabled()) {
+      stats_video_error();
+    }
     return DR_NEED_IDR;
   }
 
@@ -191,6 +203,9 @@ static int wiiu_decoder_submit_decode_unit(PDECODE_UNIT decodeUnit) {
   res = H264DECExecute(decoder, tex->yTex.surface.image);
   if ((res & ~0xff) != 0) {
     printf("h264_wiiu: Error decoding frame 0x%07X\n", res);
+    if (stats_enabled()) {
+      stats_video_error();
+    }
     return DR_NEED_IDR;
   }
 

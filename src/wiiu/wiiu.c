@@ -98,7 +98,7 @@ void wiiu_stream_init(uint32_t width, uint32_t height)
   drcAttribs[i++] = 0.0f;                      drcAttribs[i++] = 1.0f;
   GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, drcAttribs, ATTRIB_SIZE);
 
-  if (show_stats) {
+  if (stats_enabled()) {
     stats_init();
   }
 }
@@ -156,12 +156,16 @@ void wiiu_stream_draw(void)
     OSWaitEventWithTimeout(&frameEvent, FRAME_WAIT_TIMEOUT);
     tex = get_newest_frame(&dropped, &info);
     if (!tex) {
+      // Still nothing: keep the log going, so a freeze shows up in it
+      if (stats_enabled()) {
+        stats_idle();
+      }
       return;
     }
   }
 
   // Anything older than this frame was never shown, because a newer one replaced it
-  if (show_stats) {
+  if (stats_enabled()) {
     stats_frames_dropped(dropped);
   }
 
@@ -182,7 +186,7 @@ void wiiu_stream_draw(void)
   // refresh, so it's always the newest one available.
   wait_for_flip();
 
-  if (show_stats) {
+  if (stats_enabled()) {
     stats_frame_shown(&info, OSGetSystemTime());
     stats_update();
   }
@@ -195,7 +199,7 @@ void wiiu_stream_fini(void)
 
   WHBGfxFreeShaderGroup(&shaderGroup);
 
-  if (show_stats) {
+  if (stats_enabled()) {
     stats_fini();
   }
 }
@@ -250,7 +254,7 @@ void reset_frame_queue(void)
 
   OSResetEvent(&frameEvent);
 
-  if (show_stats) {
+  if (stats_enabled()) {
     stats_reset();
   }
 }

@@ -57,8 +57,9 @@ static uint32_t startBytes;     // start playing once this much is waiting
 static uint32_t maxQueuedBytes; // above this, skip packets to catch up
 static int cushionPackets;
 static uint32_t samplesSinceRunOut;
-static int playing;             // has playback started?
-static volatile uint32_t skips; // packets skipped + times we ran out
+static int playing;               // has playback started?
+static volatile uint32_t runouts; // times the sound ran out
+static volatile uint32_t trims;   // packets skipped to keep the delay down
 
 static void set_cushion(int packets) {
   cushionPackets = packets;
@@ -118,7 +119,8 @@ static int sdl_renderer_init(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURA
   set_cushion(CUSHION_MIN_PACKETS);
   samplesSinceRunOut = 0;
   playing = 0;
-  skips = 0;
+  runouts = 0;
+  trims = 0;
 
   printf("Audio buffer: %d samples\n", deviceSamples);
 
@@ -157,7 +159,7 @@ static void sdl_renderer_decode_and_play_sample(char* data, int length) {
     // cushion, instead of stuttering from here on.
     SDL_PauseAudioDevice(dev, 1);
     playing = 0;
-    skips++;
+    runouts++;
     if (cushionPackets < CUSHION_MAX_PACKETS)
       set_cushion(cushionPackets + 1);
     samplesSinceRunOut = 0;
@@ -174,7 +176,7 @@ static void sdl_renderer_decode_and_play_sample(char* data, int length) {
 
   if (queued > maxQueuedBytes) {
     // Too much audio is waiting: skip this packet so the delay doesn't grow
-    skips++;
+    trims++;
     return;
   }
 
@@ -200,7 +202,23 @@ int wiiu_audio_buffered_ms(void) {
 
 // How many times audio was skipped or ran out since the stream started
 uint32_t wiiu_audio_skips(void) {
-  return skips;
+  return runouts + trims;
+}
+
+uint32_t wiiu_audio_runouts(void) {
+  return runouts;
+}
+
+uint32_t wiiu_audio_trims(void) {
+  return trims;
+}
+
+// The current cushion against Wi-Fi hiccups, in ms (-1 if not streaming)
+int wiiu_audio_cushion_ms(void) {
+  if (dev == 0 || sampleRate == 0)
+    return -1;
+
+  return (int) ((uint64_t) cushionPackets * samplesPerFrame * 1000 / sampleRate);
 }
 
 AUDIO_RENDERER_CALLBACKS audio_callbacks_wiiu = {

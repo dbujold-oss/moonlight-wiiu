@@ -34,6 +34,7 @@ extern int swap_buttons;
 extern mouse_modes mouse_mode;
 extern int autostream;
 extern int show_stats;
+extern int stats_log;
 extern int audio_buffer_samples;
 
 extern ssize_t getline(char **buf, size_t *bufsiz, FILE *fp);
@@ -88,6 +89,7 @@ static struct option long_options[] = {
   {"mouse_mode", required_argument, NULL, 'D'},
   {"show_stats", no_argument, NULL, 'E'},
   {"audio_buffer", required_argument, NULL, 'F'},
+  {"stats_log", no_argument, NULL, 'G'},
 #endif
   {"nomouseemulation", no_argument, NULL, '4'},
   {"pin", required_argument, NULL, '5'},
@@ -291,6 +293,9 @@ static void parse_argument(int c, char* value, PCONFIGURATION config) {
     break;
   case 'F':
     audio_buffer_samples = atoi(value);
+    break;
+  case 'G':
+    stats_log = true;
     break;
 #endif
   case '4':

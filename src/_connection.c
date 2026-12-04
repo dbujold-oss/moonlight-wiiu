@@ -37,6 +37,10 @@ ConnListenerSetMotionEventState set_motion_event_state_handler = NULL;
 ConnListenerSetControllerLED set_controller_led_handler = NULL;
 
 static void connection_terminated(int errorCode) {
+#ifdef __WIIU__
+  stats_log_note("stream ended by the PC or the network (error %d)", errorCode);
+#endif
+
   switch (errorCode) {
   case ML_ERROR_GRACEFUL_TERMINATION:
     printf("Connection has been terminated gracefully.\n");
@@ -124,9 +128,15 @@ static void connection_status_update(int status) {
   switch (status) {
     case CONN_STATUS_OKAY:
       printf("Connection is okay\n");
+#ifdef __WIIU__
+      stats_log_note("Moonlight says the connection is okay again");
+#endif
       break;
     case CONN_STATUS_POOR:
       printf("Connection is poor\n");
+#ifdef __WIIU__
+      stats_log_note("Moonlight says the connection is poor");
+#endif
       break;
   }
 }

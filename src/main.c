@@ -353,6 +353,14 @@ int main(int argc, char* argv[]) {
           if (stream(client, &server, &config) == 0) {
             wiiu_proc_set_home_enabled(0);
             start_input_thread();
+
+            // With "stats_log = true", start a new log file for this stream
+            char settings[128];
+            snprintf(settings, sizeof(settings), "%dx%d, %d fps, %d kbps, packet size %d",
+                     config.stream.width, config.stream.height, config.stream.fps,
+                     config.stream.bitrate, config.stream.packetSize);
+            stats_log_start(settings);
+
             state = STATE_STREAMING;
             break;
           }
@@ -372,6 +380,8 @@ int main(int argc, char* argv[]) {
       }
       case STATE_STOP_STREAM: {
         stop_input_thread();
+        // Close the log first, so its last line still has the audio and ping numbers
+        stats_log_stop();
         LiStopConnection();
 
         if (config.quitappafter) {
@@ -386,6 +396,9 @@ int main(int argc, char* argv[]) {
       }
     }
   }
+
+  // In case the app is closed while streaming
+  stats_log_stop();
 
   Font_Deinit();
 
